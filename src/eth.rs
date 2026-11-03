@@ -95,7 +95,7 @@ pub struct EthPeripherals {
 /// on to it for as long as Ethernet should work.
 pub struct PhyPower(#[allow(dead_code, reason = "held for its Drop side effect")] Output<'static>);
 
-static DMA_STORAGE: ConstStaticCell<EthernetDmaStorage<10, 10>> =
+static DMA_STORAGE: ConstStaticCell<EthernetDmaStorage<6, 6>> =
     ConstStaticCell::new(EthernetDmaStorage::new());
 
 /// Powers up the PHY and initialises the EMAC. Can only be called once

@@ -16,7 +16,9 @@ cargo build --release ${CARGO_ARGS:-}
 ELF=target/xtensa-esp32-none-elf/release/batterymon
 
 if [[ -z "${SKIP_FLASH:-}" ]]; then
-  espflash flash --chip esp32 --non-interactive "$ELF"
+  # --erase-parts otadata: always boot the freshly flashed ota_0 image.
+  espflash flash --chip esp32 --non-interactive \
+    --partition-table partitions.csv --erase-parts otadata "$ELF"
 fi
 
 # macOS has no `timeout`; perl's alarm kills the monitor after $SECS.

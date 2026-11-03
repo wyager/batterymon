@@ -27,3 +27,6 @@ target/
 
 # Secrets (Victron advertisement keys etc.). Never commit.
 keys/
+
+# Data pulled from the board by scripts/collect.sh
+captures/

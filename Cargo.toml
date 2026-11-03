@@ -3,6 +3,8 @@ edition      = "2024"
 name         = "batterymon"
 rust-version = "1.95"
 version      = "0.1.0"
+# Binary modules live next to main.rs; don't treat them as separate binaries.
+autobins     = false
 
 [[bin]]
 name = "batterymon"
@@ -12,6 +14,10 @@ path = "./src/bin/main.rs"
 default = ["ble"]
 # BLE scanning. Turn off (`--no-default-features`) to test Ethernet on its own.
 ble = []
+# Panics right after the boot guard. Only for testing OTA rollback.
+crash-test = []
+# Hangs (busy loop) right after the boot guard. Only for testing the watchdog.
+hang-test = []
 
 [dependencies]
 esp-hal = { version = "~1.2.2", features = ["esp32", "log-04", "unstable"] }
@@ -34,6 +40,7 @@ embedded-io = "0.7.1"
 embedded-io-async = "0.7.0"
 esp-alloc = { version = "0.11.0", features = ["esp32"] }
 esp-backtrace = { version = "0.20.0", features = [
+  "custom-halt", # reset instead of hanging; see custom_halt() in main.rs
   "esp32",
   "panic-handler",
   "println",
@@ -57,6 +64,8 @@ embassy-net = { version = "0.9.0", features = [
 embassy-sync    = "0.8.0"
 embassy-futures = "0.1.2"
 heapless        = "0.9.3"
+aes             = "0.8.4"
+esp-storage     = { version = "0.10.0", features = ["esp32"] }
 
 critical-section = "1.2.0"
 static_cell      = "2.1.1"

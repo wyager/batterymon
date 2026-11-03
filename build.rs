@@ -1,6 +1,8 @@
 fn main() {
     linker_be_nice();
     check_xtensa_linker_available();
+    generate_secrets();
+
     // Workaround for esp-hal#6408; see ld/rom-bt-workaround.x.
     let ld_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ld");
     println!("cargo:rerun-if-changed=ld/rom-bt-workaround.x");
@@ -134,4 +136,92 @@ fn linker_be_nice() {
         "cargo:rustc-link-arg=-Wl,--error-handling-script={}",
         std::env::current_exe().unwrap().display()
     );
+}
+
+/// Embeds secrets from `keys/` (gitignored) as constants in
+/// `$OUT_DIR/secrets.rs`. Missing files become `None`, so the firmware still
+/// builds without them. Error messages never include file contents.
+fn generate_secrets() {
+    use std::fmt::Write as _;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = String::new();
+
+    // Victron Instant Readout key: 32 hex chars (16 bytes).
+    let victron = root.join("keys/victron.key");
+    println!("cargo:rerun-if-changed={}", victron.display());
+    match std::fs::read_to_string(&victron) {
+        Ok(text) => {
+            let hex = text.trim();
+            let bytes = decode_hex(hex).unwrap_or_else(|| {
+                panic!(
+                    "keys/victron.key must be 32 hex characters (got {} chars)",
+                    hex.len()
+                )
+            });
+            let bytes: [u8; 16] = bytes
+                .try_into()
+                .unwrap_or_else(|_| panic!("keys/victron.key must be 16 bytes"));
+            writeln!(
+                out,
+                "pub const VICTRON_KEY: Option<[u8; 16]> = Some({bytes:?});"
+            )
+            .unwrap();
+        }
+        Err(_) => {
+            println!("cargo:warning=keys/victron.key not found; Victron decoding disabled");
+            out.push_str("pub const VICTRON_KEY: Option<[u8; 16]> = None;\n");
+        }
+    }
+
+    // OTA upload token: any non-empty printable ASCII, no whitespace.
+    let token = root.join("keys/ota.token");
+    println!("cargo:rerun-if-changed={}", token.display());
+    match std::fs::read_to_string(&token) {
+        Ok(text) => {
+            let t = text.trim();
+            assert!(
+                t.len() >= 16 && t.bytes().all(|b| b.is_ascii_graphic()),
+                "keys/ota.token must be >= 16 printable non-space ASCII chars"
+            );
+            writeln!(out, "pub const OTA_TOKEN: Option<&str> = Some({t:?});").unwrap();
+        }
+        Err(_) => {
+            println!("cargo:warning=keys/ota.token not found; OTA updates disabled");
+            out.push_str("pub const OTA_TOKEN: Option<&str> = None;\n");
+        }
+    }
+
+    // Build identifier, so we can tell which image is running after an OTA.
+    let git = std::process::Command::new("git")
+        .args(["describe", "--always", "--dirty"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    writeln!(out, "pub const BUILD_ID: &str = \"{git}@{secs}\";").unwrap();
+    // Re-run when the git state changes.
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/index");
+    // ...and on any source change, so every distinct image gets a new id.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+
+    let dest = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("secrets.rs");
+    std::fs::write(dest, out).unwrap();
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
