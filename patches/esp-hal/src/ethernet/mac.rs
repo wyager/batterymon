@@ -208,7 +208,9 @@ impl EmacRegs {
             w.fespeed().bit(speed == Speed::_100M);
             w.duplex().bit(duplex == Duplex::Full);
             w.padcrcstrip().clear_bit();
-            w.rxipcoffload().set_bit();
+            // batterymon patch: RX checksum offload misreports valid frames on
+            // ESP32 (esp-hal#6173); verify in software instead.
+            w.rxipcoffload().clear_bit();
             w.retry().set_bit();
             w.watchdog().set_bit();
             w.rxown().set_bit();
