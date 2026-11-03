@@ -29,7 +29,7 @@
 - esp-hal >= 1.2.0 has a native EMAC driver (`esp_hal::ethernet`) with an
   embassy-net adapter. We use `clock::ApllClock::new(GPIO17)` + `GenericPhy::new(0)`
   (see `src/eth.rs`).
-- **Verified on hardware (2026-11-03):** link up at 100M, DHCP works, and HTTP
+- **Verified on hardware (2026-11-03):** link up, DHCP works, and HTTP
   works with BLE scanning running at the same time (50/50 status pages, 20/20
   3 KB multi-segment responses). The APLL/Wi-Fi warning in esp-hal's docs doesn't
   seem to affect BLE.
