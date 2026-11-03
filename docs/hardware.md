@@ -27,12 +27,18 @@
 - RMII data pins are fixed on the ESP32: TXD0=19, TXD1=22, TX_EN=21, RXD0=25,
   RXD1=26, CRS_DV=27.
 - esp-hal >= 1.2.0 has a native EMAC driver (`esp_hal::ethernet`) with an
-  embassy-net adapter. Use `clock::ApllClock::new(GPIO17)`.
-  - **Risk:** esp-hal's docs warn that the APLL clock is unstable while **Wi-Fi** is
-    active. We only need BLE, and ESPHome Bluetooth proxies on this board use BLE
-    together with an APLL-clocked Ethernet PHY, so it should work. Check this
-    early.
-  - Fallback crate: `esp-emac` (jethub-iot), or esp-idf-svc (std).
+  embassy-net adapter. We use `clock::ApllClock::new(GPIO17)` + `GenericPhy::new(0)`
+  (see `src/eth.rs`).
+- **Verified on hardware (2026-11-03):** link up at 100M, DHCP works, and HTTP
+  works with BLE scanning running at the same time (50/50 status pages, 20/20
+  3 KB multi-segment responses). The APLL/Wi-Fi warning in esp-hal's docs doesn't
+  seem to affect BLE.
+- **Checksum offload is broken on this chip (rev v3.1).** esp-hal 1.2.2 offloads
+  IP/TCP checksums to the EMAC. The checksums it inserts are wrong for anything
+  beyond small frames: handshakes and tiny responses work, responses over
+  ~200 bytes never arrive. We use a patched esp-hal; see `patches/README.md`.
+- Ping from another subnet gets no reply, though TCP works. Probably the router
+  filtering ICMP between VLANs. Not verified from the same subnet.
 
 ## Free GPIOs on the UEXT/EXT headers
 See the Olimex schematic (Rev. B or later) before using any other pins.
