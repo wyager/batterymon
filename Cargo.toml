@@ -8,6 +8,11 @@ version      = "0.1.0"
 name = "batterymon"
 path = "./src/bin/main.rs"
 
+[features]
+default = ["ble"]
+# BLE scanning. Turn off (`--no-default-features`) to test Ethernet on its own.
+ble = []
+
 [dependencies]
 esp-hal = { version = "~1.2.2", features = ["esp32", "log-04", "unstable"] }
 
@@ -41,7 +46,17 @@ esp-radio = { version = "1.0.0-beta.1", features = [
   "log-04",
   "unstable",
 ] }
-trouble-host = { version = "0.7.0", features = ["gatt"] }
+trouble-host = { version = "0.7.0", features = ["gatt", "scan"] }
+embassy-net = { version = "0.9.0", features = [
+  "dhcpv4",
+  "medium-ethernet",
+  "proto-ipv4",
+  "tcp",
+  "log",
+] }
+embassy-sync    = "0.8.0"
+embassy-futures = "0.1.2"
+heapless        = "0.9.3"
 
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
@@ -58,3 +73,9 @@ codegen-units = 1     # LLVM can perform better optimizations using a single thr
 debug         = 2     # prefer slower builds but better debugging experience
 lto           = 'fat'
 opt-level     = 's'
+
+# Local copy of esp-hal 1.2.2 with the ESP32 Ethernet checksum-offload fix
+# (esp-hal#6173, fixed on main but not yet released). See patches/README.md.
+# Remove once a release newer than 1.2.2 includes it.
+[patch.crates-io]
+esp-hal = { path = "patches/esp-hal" }
