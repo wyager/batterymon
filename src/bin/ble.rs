@@ -47,10 +47,13 @@ const SWEEP_EVERY: u32 = 10;
 const KNOWN_SECTIONS: [(u16, u16); 5] = [
     (5000, 17), // cell count + cell voltages
     (5017, 17), // temperature sensor count + temperatures
-    (5042, 6),  // current, voltage, remaining charge, capacity
+    (5042, 11), // current, voltage, remaining, capacity, cycles, limits
     (5122, 8),  // model string
     (5223, 1),  // device address
 ];
+
+/// Modbus id of a Renogy battery in hub mode; what the RBT...TM answers to.
+const BATTERY_ID: u8 = 48;
 
 /// Set by the HTTP server during an OTA upload so the radio stays quiet.
 pub static PAUSE: AtomicBool = AtomicBool::new(false);
@@ -493,12 +496,18 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
     let mut listener = client.listen_all().map_err(|_| "listen_all failed")?;
 
     // ── Modbus ──
-    // Device 255 is the broadcast id; renogy-bt says built-in-BT batteries
-    // answer to it. If they don't, try 48 (the usual battery id in hub mode).
-    let mut device_id = modbus::BROADCAST_ID;
+    // Start with the id that answered last time. The RBT...TM answers to 48
+    // (the battery id in hub mode), not the 255 renogy-bt uses.
+    let preferred = RENOGY.lock(|r| r.borrow().modbus_id).unwrap_or(BATTERY_ID);
+    let fallback = if preferred == BATTERY_ID {
+        modbus::BROADCAST_ID
+    } else {
+        BATTERY_ID
+    };
+    let mut device_id = preferred;
     let mut any_ok = false;
     for (i, &(start, count)) in KNOWN_SECTIONS.iter().enumerate() {
-        let ok = modbus_read(
+        let mut ok = modbus_read(
             client,
             &mut listener,
             wt,
@@ -509,11 +518,10 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
             },
         )
         .await;
-        any_ok |= ok;
         if i == 0 && !ok {
-            device_id = 48;
-            event!("renogy: no valid reply from id 255, trying id 48");
-            any_ok |= modbus_read(
+            device_id = fallback;
+            event!("renogy: no valid reply from id {}, trying id {}", preferred, fallback);
+            ok = modbus_read(
                 client,
                 &mut listener,
                 wt,
@@ -525,12 +533,17 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
             )
             .await;
         }
+        if i == 0 && ok {
+            RENOGY.lock(|r| r.borrow_mut().modbus_id = Some(device_id));
+        }
+        any_ok |= ok;
         Timer::after(Duration::from_millis(200)).await;
     }
 
     if sweep {
-        event!("renogy: register sweep 4900..5400");
-        for start in (4900u16..5400).step_by(20) {
+        // 4900..5000 answers "illegal address" on the RBT...TM.
+        event!("renogy: register sweep 5000..5400");
+        for start in (5000u16..5400).step_by(20) {
             modbus_read(
                 client,
                 &mut listener,
@@ -664,17 +677,24 @@ fn decode_known(req: &ReadRequest, resp: &modbus::ReadResponse<'_>) {
                 b.voltage_dv = reg(1);
                 b.remaining_mah = u32_at(2);
                 b.capacity_mah = u32_at(4);
+                b.cycles = reg(6);
+                b.charge_voltage_limit_dv = reg(7);
+                b.discharge_voltage_limit_dv = reg(8);
+                b.charge_current_limit_ca = reg(9).map(|v| v as i16);
+                b.discharge_current_limit_ca = reg(10).map(|v| v as i16);
             }
             5122 => {
                 b.model.clear();
+                // NUL- or space-padded ASCII.
                 for &c in resp.data.iter().take(16) {
                     if c == 0 {
                         break;
                     }
-                    let _ = b
-                        .model
-                        .push(if c.is_ascii_graphic() { c as char } else { '?' });
+                    let printable = c.is_ascii_graphic() || c == b' ';
+                    let _ = b.model.push(if printable { c as char } else { '?' });
                 }
+                let trimmed = b.model.trim_end().len();
+                b.model.truncate(trimmed);
             }
             5223 => b.device_id = reg(0),
             _ => return,

@@ -366,6 +366,18 @@ pub struct RenogyBattery {
     /// Milliamp-hours.
     pub remaining_mah: Option<u32>,
     pub capacity_mah: Option<u32>,
+    // 5048..=5052, from Renogy's smart-LFP BMS register map (not in
+    // renogy-bt). Values seen on the RBT12100LFPTMBT fit: 26 cycles,
+    // 15.0 V / 8.8 V (3.75 / 2.2 V per cell), +120 A / -160 A.
+    pub cycles: Option<u16>,
+    /// Decivolts.
+    pub charge_voltage_limit_dv: Option<u16>,
+    /// Decivolts.
+    pub discharge_voltage_limit_dv: Option<u16>,
+    /// Centiamps.
+    pub charge_current_limit_ca: Option<i16>,
+    /// Centiamps; negative (discharge direction).
+    pub discharge_current_limit_ca: Option<i16>,
     pub model: String<20>,
     pub device_id: Option<u16>,
 }
@@ -380,6 +392,8 @@ pub struct RenogyState {
     pub results: Vec<ModbusResult, MAX_MODBUS_RESULTS>,
     pub battery: RenogyBattery,
     pub battery_updated: Option<Instant>,
+    /// Modbus id that last answered (the RBT...TM uses 48, not 255).
+    pub modbus_id: Option<u8>,
 }
 
 pub static RENOGY: Shared<RenogyState> = Mutex::new(RefCell::new(RenogyState {
@@ -397,10 +411,16 @@ pub static RENOGY: Shared<RenogyState> = Mutex::new(RefCell::new(RenogyState {
         voltage_dv: None,
         remaining_mah: None,
         capacity_mah: None,
+        cycles: None,
+        charge_voltage_limit_dv: None,
+        discharge_voltage_limit_dv: None,
+        charge_current_limit_ca: None,
+        discharge_current_limit_ca: None,
         model: String::new(),
         device_id: None,
     },
     battery_updated: None,
+    modbus_id: None,
 }));
 
 impl RenogyState {

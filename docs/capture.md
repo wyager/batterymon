@@ -12,18 +12,31 @@ Repeats this cycle:
    raw advert and scan-response bytes). Logs each device once, plus payload
    changes (at most every 30 s) for devices we care about:
    - **Renogy**: name starts with `RNG`, `BT-TH` or `RBT`.
-   - **Victron**: manufacturer data with company id `0x02E1`. Adverts from
-     `11:39:17:a6:19:b3` are decrypted with `keys/victron.key` and decoded as a
-     solar charger record (see `src/victron.rs`).
+   - **Victron**: manufacturer data with company id `0x02E1`. Decrypted with
+     `keys/victron.key` and decoded as a solar charger record (see
+     `src/victron.rs`). Matched by the key-check byte, not by address: the
+     SmartSolar advertises from `ff:39:f7:a6:19:b3`, not the MAC the app shows.
 2. **Renogy GATT session** with the strongest Renogy advertiser:
-   - connect, map all services/characteristics, read every readable one,
-     subscribe to every notify/indicate one;
-   - send Modbus read requests (renogy-bt protocol: write to `0xFFD1`, replies as
-     notifications) for the known battery blocks 5000/5017/5042/5122/5223. Uses
-     device id 255, falls back to 48;
-   - every 10th session (and the first), sweep registers 4900..5400 in
+   - connect, map all services/characteristics, read the readable ones in
+     standard (0x18xx) services, subscribe to every notify/indicate one;
+   - send Modbus read requests (renogy-bt framing, replies as notifications)
+     for battery blocks 5000/5017/5042(11 regs)/5122/5223. Writes go only to
+     `0xFFD1` (BT-1/BT-2 modules) or `0xFF02` (RBT...TM). Uses the id that
+     answered last time (48 for the TM), falling back to 255;
+   - every 10th session (and the first), sweep registers 5000..5400 in
      20-register blocks;
    - log every raw request/response and decode the known blocks.
+
+### RBT12100LFPTMBT (what we found)
+
+- GATT: `1800`, `1801`, `180a`, then vendor service `ff00` with `ff01`
+  (read|notify, Modbus replies) and `ff02` (read|write_nr, Modbus requests),
+  and the Telink OTA service `00010203-0405-0607-0809-0a0b0c0d1912`.
+- **Reading `ff01`/`ff02` never completes**: the ATT read times out after 30 s
+  and the battery disconnects. Never read them, and never write to the Telink
+  OTA service.
+- Modbus id 48. 4900..4999 → exception 2 (illegal address); 5000..5260 answer.
+- Cell voltages are 0.1 V resolution (all four read 3.3 V).
 
 The Renogy battery only takes one BLE connection at a time. While the phone
 app is connected, sessions fail with a connect timeout.
@@ -32,6 +45,7 @@ app is connected, sessions fail with a connect timeout.
 
 | Path | |
 |---|---|
+| `GET /status.json` | **for polling**: battery + solar readings in SI units, `null` if unknown, `age_s` per device |
 | `GET /` | build id, boot/OTA state, Victron + Renogy summary |
 | `GET /devices` | every advertiser with raw `adv=`/`rsp=` hex |
 | `GET /log?since=N` | event lines `seq t_ms text` with seq > N (128-line ring) |

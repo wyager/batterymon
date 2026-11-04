@@ -228,6 +228,14 @@ async fn route(
             summary(body).await;
             (OK, After::Nothing)
         }
+        (Method::Get, "/status.json") => {
+            if status_json(body).is_err() {
+                body.clear();
+                let _ = body.push_str("{\"error\":\"response too large\"}");
+                return ("500 Internal Server Error", After::Nothing);
+            }
+            (OK, After::Nothing)
+        }
         (Method::Get, "/devices") => {
             devices(body);
             (OK, After::Nothing)
@@ -554,4 +562,106 @@ fn victron_page(out: &mut Body) {
             let _ = writeln!(out, "load_da {:?}", d.load_current_da);
         }
     });
+}
+
+/// `null` until the first reading, then whole seconds since it.
+fn age(t: Option<Instant>) -> Option<u32> {
+    t.map(|t| (Instant::now() - t).as_secs() as u32)
+}
+
+/// Machine-readable state of both devices, for polling. Quantities are in
+/// base SI units (V, A, Ah, °C, W, Wh); missing values are `null`.
+/// `*.age_s` says how old the reading is (a poller should treat it as
+/// stale past a few minutes).
+fn status_json(out: &mut Body) -> core::fmt::Result {
+    use batterymon::json::{Fixed, Object};
+    let mut o = Object::new(out)?;
+    o.field("build", secrets::BUILD_ID)?;
+    o.field("uptime_s", Instant::now().as_secs() as u32)?;
+
+    RENOGY.lock(|r| {
+        let r = r.borrow();
+        let b = &r.battery;
+        o.object("battery", |j| {
+            j.field("age_s", age(r.battery_updated))?;
+            j.field("model", (!b.model.is_empty()).then_some(b.model.as_str()))?;
+            j.field("voltage_v", b.voltage_dv.map(|v| Fixed::new(v.into(), 1)))?;
+            j.field("current_a", b.current_ca.map(|v| Fixed::new(v.into(), 2)))?;
+            j.field(
+                "remaining_ah",
+                b.remaining_mah.map(|v| Fixed::new(v.into(), 3)),
+            )?;
+            j.field("capacity_ah", b.capacity_mah.map(|v| Fixed::new(v.into(), 3)))?;
+            let soc = match (b.remaining_mah, b.capacity_mah) {
+                (Some(rem), Some(cap)) if cap > 0 => Some(Fixed::new(
+                    (i64::from(rem) * 1000 / i64::from(cap)).min(1000),
+                    1,
+                )),
+                _ => None,
+            };
+            j.field("soc_pct", soc)?;
+            j.field("cycles", b.cycles)?;
+            j.array(
+                "cell_v",
+                b.cell_mv.iter().map(|&v| Fixed::new(v.into(), 3)),
+            )?;
+            j.array(
+                "temp_c",
+                b.temps_dc.iter().map(|&v| Fixed::new(v.into(), 1)),
+            )?;
+            j.field(
+                "charge_voltage_limit_v",
+                b.charge_voltage_limit_dv.map(|v| Fixed::new(v.into(), 1)),
+            )?;
+            j.field(
+                "discharge_voltage_limit_v",
+                b.discharge_voltage_limit_dv.map(|v| Fixed::new(v.into(), 1)),
+            )?;
+            j.field(
+                "charge_current_limit_a",
+                b.charge_current_limit_ca.map(|v| Fixed::new(v.into(), 2)),
+            )?;
+            j.field(
+                "discharge_current_limit_a",
+                b.discharge_current_limit_ca.map(|v| Fixed::new(v.into(), 2)),
+            )?;
+            j.field("sessions", r.sessions)?;
+            j.field("sessions_ok", r.sessions_ok)?;
+            j.field(
+                "last_error",
+                (!r.last_error.is_empty()).then_some(r.last_error.as_str()),
+            )
+        })
+    })?;
+
+    VICTRON.lock(|v| {
+        let v = v.borrow();
+        let d = v.decoded;
+        o.object("solar", |j| {
+            j.field("age_s", age(v.updated))?;
+            j.field("model_id", v.header.map(|h| h.model_id))?;
+            let state = d.and_then(|d| d.charge_state);
+            j.field("charge_state", state)?;
+            j.field("charge_state_name", state.map(victron::charge_state_name))?;
+            j.field("charger_error", d.and_then(|d| d.charger_error))?;
+            j.field(
+                "battery_voltage_v",
+                d.and_then(|d| d.battery_voltage_cv)
+                    .map(|v| Fixed::new(v.into(), 2)),
+            )?;
+            j.field(
+                "battery_current_a",
+                d.and_then(|d| d.battery_current_da)
+                    .map(|v| Fixed::new(v.into(), 1)),
+            )?;
+            j.field("pv_power_w", d.and_then(|d| d.pv_power_w))?;
+            j.field("yield_today_wh", d.and_then(|d| d.yield_today_wh))?;
+            j.field(
+                "load_current_a",
+                d.and_then(|d| d.load_current_da)
+                    .map(|v| Fixed::new(v.into(), 1)),
+            )
+        })
+    })?;
+    o.end()
 }
