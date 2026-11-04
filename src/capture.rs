@@ -323,6 +323,8 @@ pub struct VictronState {
     pub addr: Option<BdAddr>,
     pub header: Option<victron::Header>,
     pub decoded: Option<SolarCharger>,
+    /// Decrypted record bytes, including any undocumented trailing bits.
+    pub plaintext: Vec<u8, 16>,
     pub last_error: Option<victron::DecodeError>,
     pub updated: Option<Instant>,
     pub updates: u32,
@@ -332,6 +334,7 @@ pub static VICTRON: Shared<VictronState> = Mutex::new(RefCell::new(VictronState 
     addr: None,
     header: None,
     decoded: None,
+    plaintext: Vec::new(),
     last_error: None,
     updated: None,
     updates: 0,
@@ -352,36 +355,6 @@ pub struct ModbusResult {
     pub at: Instant,
 }
 
-/// Decoded battery values from the registers renogy-bt knows about.
-#[derive(Clone, Default, Debug)]
-pub struct RenogyBattery {
-    /// Millivolts, one per cell.
-    pub cell_mv: Vec<u16, 16>,
-    /// Tenths of °C.
-    pub temps_dc: Vec<i16, 16>,
-    /// Centiamps (0.01 A), positive = charging.
-    pub current_ca: Option<i16>,
-    /// Decivolts (0.1 V).
-    pub voltage_dv: Option<u16>,
-    /// Milliamp-hours.
-    pub remaining_mah: Option<u32>,
-    pub capacity_mah: Option<u32>,
-    // 5048..=5052, from Renogy's smart-LFP BMS register map (not in
-    // renogy-bt). Values seen on the RBT12100LFPTMBT fit: 26 cycles,
-    // 15.0 V / 8.8 V (3.75 / 2.2 V per cell), +120 A / -160 A.
-    pub cycles: Option<u16>,
-    /// Decivolts.
-    pub charge_voltage_limit_dv: Option<u16>,
-    /// Decivolts.
-    pub discharge_voltage_limit_dv: Option<u16>,
-    /// Centiamps.
-    pub charge_current_limit_ca: Option<i16>,
-    /// Centiamps; negative (discharge direction).
-    pub discharge_current_limit_ca: Option<i16>,
-    pub model: String<20>,
-    pub device_id: Option<u16>,
-}
-
 pub struct RenogyState {
     pub target: Option<(AddrKind, BdAddr, String<NAME_CAP>)>,
     pub sessions: u32,
@@ -390,7 +363,8 @@ pub struct RenogyState {
     pub last_error: String<96>,
     pub gatt_dump: String<GATT_DUMP_CAP>,
     pub results: Vec<ModbusResult, MAX_MODBUS_RESULTS>,
-    pub battery: RenogyBattery,
+    /// Every register read so far; decode with [`crate::renogy`].
+    pub registers: crate::renogy::Registers,
     pub battery_updated: Option<Instant>,
     /// Modbus id that last answered (the RBT...TM uses 48, not 255).
     pub modbus_id: Option<u8>,
@@ -404,21 +378,7 @@ pub static RENOGY: Shared<RenogyState> = Mutex::new(RefCell::new(RenogyState {
     last_error: String::new(),
     gatt_dump: String::new(),
     results: Vec::new(),
-    battery: RenogyBattery {
-        cell_mv: Vec::new(),
-        temps_dc: Vec::new(),
-        current_ca: None,
-        voltage_dv: None,
-        remaining_mah: None,
-        capacity_mah: None,
-        cycles: None,
-        charge_voltage_limit_dv: None,
-        discharge_voltage_limit_dv: None,
-        charge_current_limit_ca: None,
-        discharge_current_limit_ca: None,
-        model: String::new(),
-        device_id: None,
-    },
+    registers: crate::renogy::Registers::new(),
     battery_updated: None,
     modbus_id: None,
 }));

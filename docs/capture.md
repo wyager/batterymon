@@ -19,13 +19,19 @@ Repeats this cycle:
 2. **Renogy GATT session** with the strongest Renogy advertiser:
    - connect, map all services/characteristics, read the readable ones in
      standard (0x18xx) services, subscribe to every notify/indicate one;
-   - send Modbus read requests (renogy-bt framing, replies as notifications)
-     for battery blocks 5000/5017/5042(11 regs)/5122/5223. Writes go only to
-     `0xFFD1` (BT-1/BT-2 modules) or `0xFF02` (RBT...TM). Uses the id that
-     answered last time (48 for the TM), falling back to 255;
-   - every 10th session (and the first), sweep registers 5000..5400 in
-     20-register blocks;
-   - log every raw request/response and decode the known blocks.
+   - read every documented register (5000..5052, 5100..5141, 5200..5229) with
+     Modbus function 0x03 in 20-register requests (renogy-bt framing, replies
+     as notifications). Writes go only to `0xFFD1` (BT-1/BT-2 modules) or
+     `0xFF02` (RBT...TM). Uses the id that answered last time (48 for the TM),
+     falling back to 255;
+   - log every raw request/response and cache the registers; `/status.json`
+     decodes them (`src/renogy.rs`).
+
+Register map: "Lithium Iron Battery BMS Modbus Protocol V1.7" (Suzhou RongSi /
+Renogy, 2020), linked from renogy-bt:
+<https://github.com/cyrils/renogy-bt/files/12444500/Lithium.Iron.Battery.BMS.Modbus.Protocol.V1.7.zh-CN.en.1.pdf>.
+The 5200 block is writable on the battery (thresholds, shutdown, device id).
+The firmware only ever reads.
 
 ### RBT12100LFPTMBT (what we found)
 
@@ -37,6 +43,22 @@ Repeats this cycle:
   OTA service.
 - Modbus id 48. 4900..4999 → exception 2 (illegal address); 5000..5260 answer.
 - Cell voltages are 0.1 V resolution (all four read 3.3 V).
+- Identity strings: serial = model = `RBT12100LFPTMBT`, manufacturer `DGJBD`,
+  software `D4` (the app's "VD4"), mainline `21`, manufacture `20`, protocol `1`.
+- Doesn't match the doc: cell voltage alarms (5100) read `0xaa` (cells 1-4
+  "above upper limit") while status1 shows no over-voltage; cell limits
+  5200..5203 read 375/350/310/23, which fits no single unit. Both are exposed
+  raw. Environment/heater temperature counts are 0 (their registers read 25.0).
+
+### Victron Instant Readout limits
+
+The solar charger advert carries only: charge state, error, battery voltage
+(0.01 V), battery current (**0.1 A**), yield today (0.01 kWh), PV power (W) and
+load current (0.1 A). **No PV voltage or PV current**, and the remaining bits of
+the record are padding (`record_hex` in `/status.json` shows them). The app
+gets PV voltage and 0.01 A current over a GATT connection. To get them here,
+either read the charger's VE.Direct port over a UART (documented text
+protocol, mV/mA resolution), or reverse engineer Victron's GATT protocol.
 
 The Renogy battery only takes one BLE connection at a time. While the phone
 app is connected, sessions fail with a connect timeout.

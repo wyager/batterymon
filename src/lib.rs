@@ -6,4 +6,5 @@ pub mod hex;
 pub mod json;
 pub mod modbus;
 pub mod ota;
+pub mod renogy;
 pub mod victron;

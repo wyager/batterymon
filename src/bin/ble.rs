@@ -13,6 +13,7 @@ use batterymon::{
     event,
     hex::{Ascii, Hex},
     modbus::{self, ReadRequest},
+    renogy,
     victron::{self, AdvertisementKey, SolarCharger},
 };
 use bt_hci::{controller::ExternalController, param::LeAdvReportsIter};
@@ -40,18 +41,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 /// Wait this long for a complete Modbus response.
 const MODBUS_TIMEOUT: Duration = Duration::from_millis(2000);
-/// Every Nth session also sweeps a wide register range.
-const SWEEP_EVERY: u32 = 10;
-
-/// Renogy battery register blocks, from renogy-bt's BatteryClient.
-const KNOWN_SECTIONS: [(u16, u16); 5] = [
-    (5000, 17), // cell count + cell voltages
-    (5017, 17), // temperature sensor count + temperatures
-    (5042, 11), // current, voltage, remaining, capacity, cycles, limits
-    (5122, 8),  // model string
-    (5223, 1),  // device address
-];
-
 /// Modbus id of a Renogy battery in hub mode; what the RBT...TM answers to.
 const BATTERY_ID: u8 = 48;
 
@@ -95,6 +84,7 @@ fn handle_victron(addr: BdAddr, data: &[u8]) {
     };
     let mut plain = [0u8; 31];
     let result = victron::decrypt(&key, payload, &mut plain);
+    let plain_len = result.map_or(0, |(_, len)| len);
     if matches!(result, Err(victron::DecodeError::KeyMismatch))
         && VICTRON.lock(|v| v.borrow().addr.is_some_and(|a| a != addr))
     {
@@ -120,6 +110,9 @@ fn handle_victron(addr: BdAddr, data: &[u8]) {
                 let first = v.decoded.is_none();
                 v.header = Some(header);
                 v.decoded = Some(decoded);
+                v.plaintext.clear();
+                let n = plain_len.min(v.plaintext.capacity());
+                let _ = v.plaintext.extend_from_slice(&plain[..n]);
                 v.last_error = None;
                 v.updated = Some(Instant::now());
                 if first {
@@ -193,7 +186,6 @@ async fn capture_loop(stack: &Stack<'_, Controller, Pool>) -> ! {
             event!("renogy: no candidate advertiser seen yet");
             continue;
         };
-        let sweep = session_no.is_multiple_of(SWEEP_EVERY);
         session_no = session_no.wrapping_add(1);
         RENOGY.lock(|r| {
             let mut r = r.borrow_mut();
@@ -201,19 +193,15 @@ async fn capture_loop(stack: &Stack<'_, Controller, Pool>) -> ! {
             r.sessions = r.sessions.wrapping_add(1);
         });
         event!(
-            "renogy session {} -> {} {:?} sweep={}",
+            "renogy session {} -> {} {:?}",
             session_no,
             Addr(&addr),
-            name.as_str(),
-            sweep
+            name.as_str()
         );
 
         let target = Address { kind, addr };
-        let result = with_timeout(
-            SESSION_TIMEOUT,
-            renogy_session(stack, &mut central, target, sweep),
-        )
-        .await;
+        let result =
+            with_timeout(SESSION_TIMEOUT, renogy_session(stack, &mut central, target)).await;
         let msg: Result<(), &str> = match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e),
@@ -334,7 +322,6 @@ async fn renogy_session(
     stack: &Stack<'_, Controller, Pool>,
     central: &mut Central<'_, Controller, Pool>,
     target: Address,
-    sweep: bool,
 ) -> Result<(), &'static str> {
     let config = ConnectConfig {
         scan_config: ScanConfig {
@@ -361,7 +348,7 @@ async fn renogy_session(
         }
     };
 
-    let result = match select(client.task(), session_body(&client, sweep)).await {
+    let result = match select(client.task(), session_body(&client)).await {
         Either::First(r) => {
             event!("gatt task ended early: {:?}", r);
             Err("disconnected")
@@ -372,7 +359,7 @@ async fn renogy_session(
     result
 }
 
-async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static str> {
+async fn session_body(client: &Client<'_>) -> Result<(), &'static str> {
     // ── Discovery ──
     let services = client.services().await.map_err(|e| {
         event!("gatt services error {:?}", e);
@@ -506,57 +493,32 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
     };
     let mut device_id = preferred;
     let mut any_ok = false;
-    for (i, &(start, count)) in KNOWN_SECTIONS.iter().enumerate() {
-        let mut ok = modbus_read(
-            client,
-            &mut listener,
-            wt,
-            ReadRequest {
-                device_id,
-                start,
-                count,
-            },
-        )
-        .await;
+    let chunks = renogy::BLOCKS.iter().flat_map(|&(start, count)| {
+        (start..start + count)
+            .step_by(usize::from(renogy::MAX_READ))
+            .map(move |s| (s, renogy::MAX_READ.min(start + count - s)))
+    });
+    for (i, (start, count)) in chunks.enumerate() {
+        let req = |device_id| ReadRequest {
+            device_id,
+            start,
+            count,
+        };
+        let mut ok = modbus_read(client, &mut listener, wt, req(device_id)).await;
         if i == 0 && !ok {
             device_id = fallback;
-            event!("renogy: no valid reply from id {}, trying id {}", preferred, fallback);
-            ok = modbus_read(
-                client,
-                &mut listener,
-                wt,
-                ReadRequest {
-                    device_id,
-                    start,
-                    count,
-                },
-            )
-            .await;
+            event!(
+                "renogy: no valid reply from id {}, trying id {}",
+                preferred,
+                fallback
+            );
+            ok = modbus_read(client, &mut listener, wt, req(device_id)).await;
         }
         if i == 0 && ok {
             RENOGY.lock(|r| r.borrow_mut().modbus_id = Some(device_id));
         }
         any_ok |= ok;
         Timer::after(Duration::from_millis(200)).await;
-    }
-
-    if sweep {
-        // 4900..5000 answers "illegal address" on the RBT...TM.
-        event!("renogy: register sweep 5000..5400");
-        for start in (5000u16..5400).step_by(20) {
-            modbus_read(
-                client,
-                &mut listener,
-                wt,
-                ReadRequest {
-                    device_id,
-                    start,
-                    count: 20,
-                },
-            )
-            .await;
-            Timer::after(Duration::from_millis(200)).await;
-        }
     }
 
     if any_ok {
@@ -630,7 +592,7 @@ async fn modbus_read(
     );
 
     if let Ok(resp) = &parsed {
-        decode_known(&req, resp);
+        store_registers(&req, resp);
     }
     RENOGY.lock(|r| {
         r.borrow_mut().store_result(ModbusResult {
@@ -645,60 +607,11 @@ async fn modbus_read(
     parsed.is_ok()
 }
 
-/// Decodes the register blocks renogy-bt documents into [`capture::RenogyBattery`].
-fn decode_known(req: &ReadRequest, resp: &modbus::ReadResponse<'_>) {
-    let reg = |i| resp.register(i);
-    let u32_at = |i| Some((u32::from(reg(i)?) << 16) | u32::from(reg(i + 1)?));
+/// Caches the registers of a valid response; decoding happens at render time.
+fn store_registers(req: &ReadRequest, resp: &modbus::ReadResponse<'_>) {
     RENOGY.lock(|r| {
         let mut r = r.borrow_mut();
-        let b = &mut r.battery;
-        match req.start {
-            5000 => {
-                b.cell_mv.clear();
-                let n = usize::from(reg(0).unwrap_or(0)).min(16);
-                for i in 0..n {
-                    // 0.1 V units per renogy-bt.
-                    if let Some(v) = reg(1 + i) {
-                        let _ = b.cell_mv.push(v.saturating_mul(100));
-                    }
-                }
-            }
-            5017 => {
-                b.temps_dc.clear();
-                let n = usize::from(reg(0).unwrap_or(0)).min(16);
-                for i in 0..n {
-                    if let Some(v) = reg(1 + i) {
-                        let _ = b.temps_dc.push(v as i16);
-                    }
-                }
-            }
-            5042 => {
-                b.current_ca = reg(0).map(|v| v as i16);
-                b.voltage_dv = reg(1);
-                b.remaining_mah = u32_at(2);
-                b.capacity_mah = u32_at(4);
-                b.cycles = reg(6);
-                b.charge_voltage_limit_dv = reg(7);
-                b.discharge_voltage_limit_dv = reg(8);
-                b.charge_current_limit_ca = reg(9).map(|v| v as i16);
-                b.discharge_current_limit_ca = reg(10).map(|v| v as i16);
-            }
-            5122 => {
-                b.model.clear();
-                // NUL- or space-padded ASCII.
-                for &c in resp.data.iter().take(16) {
-                    if c == 0 {
-                        break;
-                    }
-                    let printable = c.is_ascii_graphic() || c == b' ';
-                    let _ = b.model.push(if printable { c as char } else { '?' });
-                }
-                let trimmed = b.model.trim_end().len();
-                b.model.truncate(trimmed);
-            }
-            5223 => b.device_id = reg(0),
-            _ => return,
-        }
+        r.registers.store(req.start, resp.data);
         r.battery_updated = Some(Instant::now());
     });
 }

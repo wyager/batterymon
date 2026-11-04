@@ -22,7 +22,7 @@ use batterymon::{
     event,
     hex::Hex,
     ota::{SECTOR, Upload},
-    victron,
+    renogy, victron,
 };
 use embassy_net::{Stack, tcp::TcpSocket};
 use embassy_time::{Duration, Instant, Timer};
@@ -450,47 +450,24 @@ fn renogy_summary(out: &mut Body) {
         }
         let _ = writeln!(
             out,
-            "sessions {} ok {} last_age_s {} last_error {:?}",
+            "sessions {} ok {} last_age_s {} last_error {:?} modbus_id {:?}",
             r.sessions,
             r.sessions_ok,
             age_s(r.last_session),
-            r.last_error.as_str()
+            r.last_error.as_str(),
+            r.modbus_id
         );
-        let b = &r.battery;
+        let reg = &r.registers;
         let _ = writeln!(out, "battery_age_s {}", age_s(r.battery_updated));
         let _ = writeln!(
             out,
-            "model {:?} device_id {:?}",
-            b.model.as_str(),
-            b.device_id
+            "voltage_dv {:?} current_ca {:?} remaining_mah {:?} capacity_mah {:?}",
+            reg.get(renogy::VOLTAGE),
+            reg.get_i16(renogy::CURRENT),
+            reg.get_u32(renogy::REMAINING),
+            reg.get_u32(renogy::CAPACITY)
         );
-        if let Some(v) = b.voltage_dv {
-            let _ = writeln!(out, "voltage_v {}.{}", v / 10, v % 10);
-        }
-        if let Some(c) = b.current_ca {
-            let sign = if c < 0 { "-" } else { "" };
-            let a = c.unsigned_abs();
-            let _ = writeln!(out, "current_a {}{}.{:02}", sign, a / 100, a % 100);
-        }
-        if let (Some(rem), Some(cap)) = (b.remaining_mah, b.capacity_mah) {
-            let soc_x100 = if cap > 0 {
-                u64::from(rem) * 10000 / u64::from(cap)
-            } else {
-                0
-            };
-            let _ = writeln!(
-                out,
-                "remaining_ah {}.{:03} capacity_ah {}.{:03} soc_pct {}.{:02}",
-                rem / 1000,
-                rem % 1000,
-                cap / 1000,
-                cap % 1000,
-                soc_x100 / 100,
-                soc_x100 % 100
-            );
-        }
-        let _ = writeln!(out, "cells_mv {:?}", b.cell_mv.as_slice());
-        let _ = writeln!(out, "temps_dC {:?}", b.temps_dc.as_slice());
+        let _ = writeln!(out, "(full decode: /status.json)");
     });
 }
 
@@ -534,6 +511,7 @@ fn victron_page(out: &mut Body) {
             v.last_error,
             v.header
         );
+        let _ = writeln!(out, "record_hex {}", Hex(&v.plaintext));
         if let Some(d) = v.decoded {
             if let Some(s) = d.charge_state {
                 let _ = writeln!(
@@ -581,57 +559,7 @@ fn status_json(out: &mut Body) -> core::fmt::Result {
 
     RENOGY.lock(|r| {
         let r = r.borrow();
-        let b = &r.battery;
-        o.object("battery", |j| {
-            j.field("age_s", age(r.battery_updated))?;
-            j.field("model", (!b.model.is_empty()).then_some(b.model.as_str()))?;
-            j.field("voltage_v", b.voltage_dv.map(|v| Fixed::new(v.into(), 1)))?;
-            j.field("current_a", b.current_ca.map(|v| Fixed::new(v.into(), 2)))?;
-            j.field(
-                "remaining_ah",
-                b.remaining_mah.map(|v| Fixed::new(v.into(), 3)),
-            )?;
-            j.field("capacity_ah", b.capacity_mah.map(|v| Fixed::new(v.into(), 3)))?;
-            let soc = match (b.remaining_mah, b.capacity_mah) {
-                (Some(rem), Some(cap)) if cap > 0 => Some(Fixed::new(
-                    (i64::from(rem) * 1000 / i64::from(cap)).min(1000),
-                    1,
-                )),
-                _ => None,
-            };
-            j.field("soc_pct", soc)?;
-            j.field("cycles", b.cycles)?;
-            j.array(
-                "cell_v",
-                b.cell_mv.iter().map(|&v| Fixed::new(v.into(), 3)),
-            )?;
-            j.array(
-                "temp_c",
-                b.temps_dc.iter().map(|&v| Fixed::new(v.into(), 1)),
-            )?;
-            j.field(
-                "charge_voltage_limit_v",
-                b.charge_voltage_limit_dv.map(|v| Fixed::new(v.into(), 1)),
-            )?;
-            j.field(
-                "discharge_voltage_limit_v",
-                b.discharge_voltage_limit_dv.map(|v| Fixed::new(v.into(), 1)),
-            )?;
-            j.field(
-                "charge_current_limit_a",
-                b.charge_current_limit_ca.map(|v| Fixed::new(v.into(), 2)),
-            )?;
-            j.field(
-                "discharge_current_limit_a",
-                b.discharge_current_limit_ca.map(|v| Fixed::new(v.into(), 2)),
-            )?;
-            j.field("sessions", r.sessions)?;
-            j.field("sessions_ok", r.sessions_ok)?;
-            j.field(
-                "last_error",
-                (!r.last_error.is_empty()).then_some(r.last_error.as_str()),
-            )
-        })
+        o.object("battery", |j| battery_json(j, &r))
     })?;
 
     VICTRON.lock(|v| {
@@ -660,8 +588,165 @@ fn status_json(out: &mut Body) -> core::fmt::Result {
                 "load_current_a",
                 d.and_then(|d| d.load_current_da)
                     .map(|v| Fixed::new(v.into(), 1)),
+            )?;
+            let mut hex: String<32> = String::new();
+            let _ = write!(hex, "{}", Hex(&v.plaintext));
+            j.field(
+                "record_hex",
+                (!v.plaintext.is_empty()).then_some(hex.as_str()),
             )
         })
     })?;
     o.end()
+}
+
+fn battery_json<W: core::fmt::Write>(
+    j: &mut batterymon::json::Object<'_, W>,
+    r: &batterymon::capture::RenogyState,
+) -> core::fmt::Result {
+    use batterymon::json::Fixed;
+    use renogy as R;
+    let reg = &r.registers;
+    let deci = |v: u16| Fixed::new(v.into(), 1);
+    let deci_signed = |v: u16| Fixed::new((v as i16).into(), 1);
+    let centi_signed = |v: i16| Fixed::new(v.into(), 2);
+    let milli = |v: u32| Fixed::new(v.into(), 3);
+
+    j.field("age_s", age(r.battery_updated))?;
+
+    // Identity
+    let model = reg.ascii::<20>(R::MODEL.0, R::MODEL.1);
+    j.field("model", model.as_deref())?;
+    let serial = reg.ascii::<20>(R::SERIAL.0, R::SERIAL.1);
+    j.field("serial", serial.as_deref())?;
+    let manufacturer = reg.ascii::<24>(R::MANUFACTURER.0, R::MANUFACTURER.1);
+    j.field("manufacturer", manufacturer.as_deref())?;
+    let sw = reg.ascii::<8>(R::SOFTWARE_VERSION.0, R::SOFTWARE_VERSION.1);
+    j.field("software_version", sw.as_deref())?;
+    let mfg = reg.ascii::<8>(R::MANUFACTURE_VERSION.0, R::MANUFACTURE_VERSION.1);
+    j.field("manufacture_version", mfg.as_deref())?;
+    let main = reg.ascii::<8>(R::MAINLINE_VERSION.0, R::MAINLINE_VERSION.1);
+    j.field("mainline_version", main.as_deref())?;
+    let proto = reg.ascii::<8>(R::PROTOCOL_VERSION.0, R::PROTOCOL_VERSION.1);
+    j.field("protocol_version", proto.as_deref())?;
+    j.field("device_id", reg.get(R::DEVICE_ID))?;
+
+    // Measurements
+    let voltage = reg.get(R::VOLTAGE);
+    let current = reg.get_i16(R::CURRENT);
+    j.field("voltage_v", voltage.map(deci))?;
+    j.field("current_a", current.map(centi_signed))?;
+    // V (0.1) x A (0.01) = W with 3 decimals.
+    let power = voltage
+        .zip(current)
+        .map(|(v, c)| Fixed::new(i64::from(v) * i64::from(c), 3));
+    j.field("power_w", power)?;
+    let remaining = reg.get_u32(R::REMAINING);
+    let capacity = reg.get_u32(R::CAPACITY);
+    j.field("remaining_ah", remaining.map(milli))?;
+    j.field("capacity_ah", capacity.map(milli))?;
+    let soc = match (remaining, capacity) {
+        (Some(rem), Some(cap)) if cap > 0 => Some(Fixed::new(
+            (i64::from(rem) * 1000 / i64::from(cap)).min(1000),
+            1,
+        )),
+        _ => None,
+    };
+    j.field("soc_pct", soc)?;
+    j.field("cycles", reg.get(R::CYCLES))?;
+    j.array(
+        "cell_v",
+        reg.counted(R::CELL_COUNT, 16)
+            .into_iter()
+            .flatten()
+            .map(deci),
+    )?;
+    j.array(
+        "cell_temp_c",
+        reg.counted(R::CELL_TEMP_COUNT, 16)
+            .into_iter()
+            .flatten()
+            .map(deci_signed),
+    )?;
+    j.field("bms_temp_c", reg.get(R::BMS_TEMP).map(deci_signed))?;
+    j.array(
+        "env_temp_c",
+        reg.counted(R::ENV_TEMP_COUNT, 2)
+            .into_iter()
+            .flatten()
+            .map(deci_signed),
+    )?;
+    j.array(
+        "heater_temp_c",
+        reg.counted(R::HEATER_TEMP_COUNT, 2)
+            .into_iter()
+            .flatten()
+            .map(deci_signed),
+    )?;
+
+    // Limits the BMS currently asks the charger to respect.
+    j.field(
+        "charge_voltage_limit_v",
+        reg.get(R::CHARGE_VOLTAGE_LIMIT).map(deci),
+    )?;
+    j.field(
+        "discharge_voltage_limit_v",
+        reg.get(R::DISCHARGE_VOLTAGE_LIMIT).map(deci),
+    )?;
+    j.field(
+        "charge_current_limit_a",
+        reg.get_i16(R::CHARGE_CURRENT_LIMIT).map(centi_signed),
+    )?;
+    j.field(
+        "discharge_current_limit_a",
+        reg.get_i16(R::DISCHARGE_CURRENT_LIMIT).map(centi_signed),
+    )?;
+
+    // Status
+    let flags = |j: &mut batterymon::json::Object<'_, W>, key, addr, table| match reg.get(addr) {
+        Some(w) => j.array(key, R::active(w, table)),
+        None => j.field(key, Option::<u8>::None),
+    };
+    flags(j, "protection", R::STATUS1, R::STATUS1_FLAGS)?;
+    flags(j, "warning", R::STATUS2, R::STATUS2_FLAGS)?;
+    flags(
+        j,
+        "charge_discharge",
+        R::CHARGE_DISCHARGE_STATUS,
+        R::CHARGE_DISCHARGE_FLAGS,
+    )?;
+    match reg.get(R::STATUS3) {
+        Some(w) => j.array("cell_voltage_errors", R::cell_errors(w))?,
+        None => j.field("cell_voltage_errors", Option::<u8>::None)?,
+    }
+    j.object("raw_status", |k| {
+        k.field("cell_voltage_alarms", reg.get_u32(R::CELL_VOLTAGE_ALARMS))?;
+        k.field("cell_temp_alarms", reg.get_u32(R::CELL_TEMP_ALARMS))?;
+        k.field("other_alarms", reg.get_u32(R::OTHER_ALARMS))?;
+        k.field("status1", reg.get(R::STATUS1))?;
+        k.field("status2", reg.get(R::STATUS2))?;
+        k.field("status3", reg.get(R::STATUS3))?;
+        k.field("charge_discharge", reg.get(R::CHARGE_DISCHARGE_STATUS))
+    })?;
+
+    // Protection thresholds (5200..)
+    j.object("thresholds", |k| {
+        for &(addr, name, unit) in R::LIMITS.iter() {
+            let v = reg.get(addr);
+            match unit {
+                R::Unit::DeciVolt => k.field(name, v.map(deci))?,
+                R::Unit::DeciCelsius => k.field(name, v.map(deci_signed))?,
+                R::Unit::CentiAmp => k.field(name, v.map(|v| centi_signed(v as i16)))?,
+                R::Unit::Raw => k.field(name, v)?,
+            }
+        }
+        Ok(())
+    })?;
+
+    j.field("sessions", r.sessions)?;
+    j.field("sessions_ok", r.sessions_ok)?;
+    j.field(
+        "last_error",
+        (!r.last_error.is_empty()).then_some(r.last_error.as_str()),
+    )
 }
