@@ -1,7 +1,8 @@
 //! Victron "Instant Readout" BLE advertisement decoding.
 //!
 //! Manufacturer data (company 0x02E1) payload layout, per victron-ble:
-//! - `[0..2]` prefix (0x0010 LE)
+//! - `[0..2]` prefix. `[0]` is 0x10 ("product advertisement"); `[1]` varies
+//!   (the SmartSolar 100/20 sends 0x02).
 //! - `[2..4]` model id (LE)
 //! - `[4]`    readout/record type (0x01 = solar charger)
 //! - `[5..7]` IV / data counter (LE)
@@ -16,6 +17,8 @@ use aes::{
 
 pub const COMPANY_ID: u16 = 0x02E1;
 pub const RECORD_SOLAR_CHARGER: u8 = 0x01;
+/// First payload byte of every Instant Readout advert.
+const PRODUCT_ADVERTISEMENT: u8 = 0x10;
 /// Longest ciphertext a legacy advert can carry.
 const MAX_CIPHERTEXT: usize = 31;
 
@@ -25,7 +28,7 @@ pub struct AdvertisementKey(pub [u8; 16]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     TooShort,
-    BadPrefix(u16),
+    BadPrefix(u8),
     KeyMismatch,
     UnsupportedRecord(u8),
 }
@@ -42,9 +45,8 @@ pub fn parse_header(payload: &[u8]) -> Result<Header, DecodeError> {
     if payload.len() < 9 {
         return Err(DecodeError::TooShort);
     }
-    let prefix = u16::from_le_bytes([payload[0], payload[1]]);
-    if prefix != 0x0010 {
-        return Err(DecodeError::BadPrefix(prefix));
+    if payload[0] != PRODUCT_ADVERTISEMENT {
+        return Err(DecodeError::BadPrefix(payload[0]));
     }
     Ok(Header {
         model_id: u16::from_le_bytes([payload[2], payload[3]]),

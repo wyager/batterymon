@@ -43,9 +43,6 @@ const MODBUS_TIMEOUT: Duration = Duration::from_millis(2000);
 /// Every Nth session also sweeps a wide register range.
 const SWEEP_EVERY: u32 = 10;
 
-/// The Victron device `keys/victron.key` belongs to.
-const VICTRON_ADDR: BdAddr = capture::addr_from_display([0x11, 0x39, 0x17, 0xa6, 0x19, 0xb3]);
-
 /// Renogy battery register blocks, from renogy-bt's BatteryClient.
 const KNOWN_SECTIONS: [(u16, u16); 5] = [
     (5000, 17), // cell count + cell voltages
@@ -75,9 +72,10 @@ impl EventHandler for Recorder {
                 report.rssi,
                 report.data,
             );
-            if report.addr == VICTRON_ADDR {
-                handle_victron(report.addr, report.data);
-            }
+            // Not filtered by address: the MPPT advertises as
+            // ff:39:f7:a6:19:b3, not the 11:39:17:a6:19:b3 the app shows.
+            // The key-check byte picks out the device our key belongs to.
+            handle_victron(report.addr, report.data);
         }
     }
 }
@@ -93,7 +91,14 @@ fn handle_victron(addr: BdAddr, data: &[u8]) {
         return;
     };
     let mut plain = [0u8; 31];
-    let result = victron::decrypt(&key, payload, &mut plain).and_then(|(header, len)| {
+    let result = victron::decrypt(&key, payload, &mut plain);
+    if matches!(result, Err(victron::DecodeError::KeyMismatch))
+        && VICTRON.lock(|v| v.borrow().addr.is_some_and(|a| a != addr))
+    {
+        // Another Victron device, and we've already found ours.
+        return;
+    }
+    let result = result.and_then(|(header, len)| {
         if header.record_type != victron::RECORD_SOLAR_CHARGER {
             return Err(victron::DecodeError::UnsupportedRecord(header.record_type));
         }
@@ -288,6 +293,39 @@ fn props_str(p: &CharacteristicProps) -> heapless::String<48> {
 struct WriteTarget {
     handle: u16,
     with_response: bool,
+    rank: WriteRank,
+}
+
+/// How confident we are that a writable characteristic takes Modbus requests.
+/// Variants are ordered worst to best, so the highest rank seen wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WriteRank {
+    /// Some writable characteristic in a vendor (non-0x18xx) service.
+    VendorWritable,
+    /// 0xFF02, the write half of the 0xFF00 service the RBT...TM exposes
+    /// (0xFF01 there is read|notify).
+    Ff02,
+    /// 0xFFD1 in service 0xFFD0, what renogy-bt uses for BT-1/BT-2 modules.
+    Ffd1,
+}
+
+impl WriteRank {
+    fn of(svc_uuid: &Uuid, chr_uuid: &Uuid) -> Option<Self> {
+        if is_short(chr_uuid, 0xFFD1) {
+            Some(Self::Ffd1)
+        } else if is_short(chr_uuid, 0xFF02) {
+            Some(Self::Ff02)
+        } else if !is_standard_service(svc_uuid) {
+            Some(Self::VendorWritable)
+        } else {
+            None
+        }
+    }
+}
+
+/// Bluetooth SIG services are 0x18xx (GAP, GATT, device info, ...).
+fn is_standard_service(u: &Uuid) -> bool {
+    matches!(u, Uuid::Uuid16(b) if u16::from_le_bytes(*b) & 0xFF00 == 0x1800)
 }
 
 async fn renogy_session(
@@ -385,7 +423,15 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
                 c.cccd_handle
             );
 
-            if c.props.any(&[CharacteristicProp::Read]) {
+            // Don't read characteristics that notify: the RBT...TM never
+            // answers a read of 0xFF01, the ATT read times out after 30 s,
+            // and the battery disconnects. Their data arrives as notifications.
+            let notifies = c
+                .props
+                .any(&[CharacteristicProp::Notify, CharacteristicProp::Indicate]);
+            if notifies && c.props.any(&[CharacteristicProp::Read]) {
+                let _ = writeln!(dump, "    value (read skipped: notifies)");
+            } else if c.props.any(&[CharacteristicProp::Read]) {
                 match client.read_handle(c.handle, &mut read_buf).await {
                     Ok(n) => {
                         let v = &read_buf[..n];
@@ -418,18 +464,25 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
                 }
             }
 
-            // renogy-bt writes Modbus requests to 0xFFD1 in service 0xFFD0.
             let writable = c.props.any(&[
                 CharacteristicProp::Write,
                 CharacteristicProp::WriteWithoutResponse,
             ]);
-            if writable && is_short(&c.uuid, 0xFFD1) {
+            if writable
+                && let Some(rank) = WriteRank::of(&svc.uuid(), &c.uuid)
+                && write_target.is_none_or(|t| rank > t.rank)
+            {
                 write_target = Some(WriteTarget {
                     handle: c.handle,
                     with_response: c.props.any(&[CharacteristicProp::Write]),
+                    rank,
                 });
             }
         }
+    }
+    if let Some(t) = write_target {
+        let _ = writeln!(dump, "modbus write target handle={} {:?}", t.handle, t.rank);
+        event!("renogy write target handle={} {:?}", t.handle, t.rank);
     }
     RENOGY.lock(|r| {
         let mut r = r.borrow_mut();
@@ -438,7 +491,7 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
     });
 
     let Some(wt) = write_target else {
-        return Err("no 0xFFD1 write characteristic");
+        return Err("no writable vendor characteristic");
     };
     let mut listener = client.listen_all().map_err(|_| "listen_all failed")?;
 
