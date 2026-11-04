@@ -1,5 +1,6 @@
 [package]
 edition      = "2024"
+license      = "MIT"
 name         = "batterymon"
 rust-version = "1.95"
 version      = "0.1.0"
