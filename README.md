@@ -72,9 +72,8 @@ Secrets go in `keys/` (gitignored), and `build.rs` embeds them:
 After that the board can stay in the box:
 
 ```sh
-scripts/find.sh 192.168.1 1 254   # find it on a subnet
-scripts/collect.sh <ip>           # snapshot all pages + append the event log
-scripts/ota.sh <ip>               # build and upload new firmware
+scripts/collect.sh <ip>   # snapshot all pages + append the event log
+scripts/ota.sh <ip>       # build and upload new firmware
 ```
 
 ### Patched esp-hal

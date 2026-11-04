@@ -30,3 +30,4 @@ keys/
 
 # Data pulled from the board by scripts/collect.sh
 captures/
+CLAUDE.local.md
