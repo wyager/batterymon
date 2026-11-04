@@ -45,7 +45,11 @@ app is connected, sessions fail with a connect timeout.
 
 - `scripts/collect.sh <ip> [poll_s]`: snapshots all pages into
   `captures/<timestamp>/` and appends new log lines to `captures/events.log`
-  (picks up where it left off; `captures/` is gitignored).
+  (picks up where it left off, and starts over after a reboot; `captures/` is
+  gitignored). Each line is `<boot_epoch> <seq> <t_ms> <text>`, so a line's
+  wall-clock time is `boot_epoch + t_ms/1000`.
+- `scripts/find.sh [prefix] [first] [last]`: finds the board by probing HTTP
+  status pages (default 10.20.7.100-200).
 - `scripts/ota.sh <ip>`: builds, packages (`espflash save-image`) and uploads.
   Takes about 6 s for 460 KB.
 - `scripts/flash.sh [s]`: USB flash + serial capture (bench only).

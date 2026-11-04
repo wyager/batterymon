@@ -17,10 +17,24 @@ done
 echo "snapshot: $SNAP"
 
 LOG=captures/events.log
-# Lines are "seq t_ms text". A smaller seq than we have means the board rebooted.
+# Lines are "seq t_ms text". captures/.last_seq holds "<boot_epoch> <seq>";
+# boot_epoch (now - uptime) changes when the board reboots, and seq restarts.
+boot_epoch() {
+  local up
+  up=$(curl -sS -m 10 "http://$IP/" | awk '/^uptime_s/ {print $2}') || return 1
+  [[ -n "$up" ]] || return 1
+  echo $(( $(date +%s) - up ))
+}
 pull_log() {
-  local since=0
-  [[ -s captures/.last_seq ]] && since=$(cat captures/.last_seq)
+  local boot since=0 saved_boot=0 saved_seq=0
+  boot=$(boot_epoch) || return 1
+  [[ -s captures/.last_seq ]] && read -r saved_boot saved_seq < captures/.last_seq
+  # Same boot if the epochs agree to within a minute (uptime/clock jitter).
+  if (( saved_boot > 0 && boot - saved_boot < 60 && saved_boot - boot < 60 )); then
+    since=$saved_seq; boot=$saved_boot
+  else
+    echo "board rebooted since last pull; reading its log from the start" >&2
+  fi
   while :; do
     local chunk
     chunk=$(curl -sS -m 10 "http://$IP/log?since=$since") || return 1
@@ -28,17 +42,13 @@ pull_log() {
     local first
     first=$(head -1 <<<"$chunk" | cut -d' ' -f1)
     if (( first <= since )); then break; fi
-    printf '%s\n' "$chunk" | sed "s/^/$(date +%s) /" >> "$LOG"
+    printf '%s\n' "$chunk" | sed "s/^/$boot /" >> "$LOG"
     since=$(tail -1 <<<"$chunk" | cut -d' ' -f1)
-    echo "$since" > captures/.last_seq
   done
-  # Board rebooted (seq restarted): reset and pull from the beginning next time.
-  local last
-  last=$(curl -sS -m 10 "http://$IP/" | awk '/^log_last_seq/ {print $2}')
-  if [[ -n "$last" ]] && (( last < since )); then echo 0 > captures/.last_seq; fi
+  echo "$boot $since" > captures/.last_seq
 }
 pull_log
-echo "log: $LOG (last seq $(cat captures/.last_seq 2>/dev/null || echo 0))"
+echo "log: $LOG (boot/seq $(cat captures/.last_seq 2>/dev/null || echo none))"
 if [[ -n "$POLL" ]]; then
   while sleep "$POLL"; do pull_log || echo "poll failed $(date)" >&2; done
 fi

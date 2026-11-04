@@ -296,12 +296,13 @@ struct WriteTarget {
     rank: WriteRank,
 }
 
-/// How confident we are that a writable characteristic takes Modbus requests.
-/// Variants are ordered worst to best, so the highest rank seen wins.
+/// Characteristics known to take Modbus requests. Variants are ordered worst
+/// to best, so the highest rank seen wins. Deliberately no "any writable"
+/// fallback: the TM also exposes the Telink OTA service
+/// (00010203-0405-0607-0809-0a0b0c0d1912), and writing Modbus frames into a
+/// firmware-update characteristic could brick its BLE module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WriteRank {
-    /// Some writable characteristic in a vendor (non-0x18xx) service.
-    VendorWritable,
     /// 0xFF02, the write half of the 0xFF00 service the RBT...TM exposes
     /// (0xFF01 there is read|notify).
     Ff02,
@@ -310,13 +311,11 @@ enum WriteRank {
 }
 
 impl WriteRank {
-    fn of(svc_uuid: &Uuid, chr_uuid: &Uuid) -> Option<Self> {
+    fn of(chr_uuid: &Uuid) -> Option<Self> {
         if is_short(chr_uuid, 0xFFD1) {
             Some(Self::Ffd1)
         } else if is_short(chr_uuid, 0xFF02) {
             Some(Self::Ff02)
-        } else if !is_standard_service(svc_uuid) {
-            Some(Self::VendorWritable)
         } else {
             None
         }
@@ -423,15 +422,13 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
                 c.cccd_handle
             );
 
-            // Don't read characteristics that notify: the RBT...TM never
-            // answers a read of 0xFF01, the ATT read times out after 30 s,
-            // and the battery disconnects. Their data arrives as notifications.
-            let notifies = c
-                .props
-                .any(&[CharacteristicProp::Notify, CharacteristicProp::Indicate]);
-            if notifies && c.props.any(&[CharacteristicProp::Read]) {
-                let _ = writeln!(dump, "    value (read skipped: notifies)");
-            } else if c.props.any(&[CharacteristicProp::Read]) {
+            // Only read standard (0x18xx) services. The RBT...TM never
+            // answers reads of its vendor characteristics (0xFF01, 0xFF02):
+            // the ATT read times out after 30 s and the battery disconnects.
+            let readable = c.props.any(&[CharacteristicProp::Read]);
+            if readable && !is_standard_service(&svc.uuid()) {
+                let _ = writeln!(dump, "    value (read skipped: vendor service)");
+            } else if readable {
                 match client.read_handle(c.handle, &mut read_buf).await {
                     Ok(n) => {
                         let v = &read_buf[..n];
@@ -469,7 +466,7 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
                 CharacteristicProp::WriteWithoutResponse,
             ]);
             if writable
-                && let Some(rank) = WriteRank::of(&svc.uuid(), &c.uuid)
+                && let Some(rank) = WriteRank::of(&c.uuid)
                 && write_target.is_none_or(|t| rank > t.rank)
             {
                 write_target = Some(WriteTarget {
@@ -491,7 +488,7 @@ async fn session_body(client: &Client<'_>, sweep: bool) -> Result<(), &'static s
     });
 
     let Some(wt) = write_target else {
-        return Err("no writable vendor characteristic");
+        return Err("no 0xFFD1/0xFF02 write characteristic");
     };
     let mut listener = client.listen_all().map_err(|_| "listen_all failed")?;
 
