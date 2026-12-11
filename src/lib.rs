@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod capture;
+pub mod combustion;
 pub mod eth;
 pub mod hex;
 pub mod json;

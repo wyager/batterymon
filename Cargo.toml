@@ -15,6 +15,10 @@ path = "./src/bin/main.rs"
 default = ["ble"]
 # BLE scanning. Turn off (`--no-default-features`) to test Ethernet on its own.
 ble = []
+# A different firmware for the same board: instead of the Renogy battery and
+# the Victron charger it reads Combustion Inc. thermometers (probes, Giant
+# Grill Gauge, MeatNet nodes) from their adverts. See docs/combustion.md.
+combustion = []
 # Panics right after the boot guard. Only for testing OTA rollback.
 crash-test = []
 # Hangs (busy loop) right after the boot guard. Only for testing the watchdog.

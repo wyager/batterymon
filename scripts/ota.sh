@@ -2,6 +2,9 @@
 # Build and upload firmware over Ethernet (no USB needed).
 #
 # Usage: scripts/ota.sh <board-ip>
+#        FW=combustion scripts/ota.sh <board-ip>   (the Combustion firmware)
+#
+# Refuses if the board runs the other firmware variant (FORCE=1 overrides).
 #
 # The board writes the image to its inactive slot and reboots into it. If the
 # new image doesn't stay up with the network for ~60 s within 3 boots, the
@@ -14,10 +17,29 @@ TOKEN_FILE=keys/ota.token
 # shellcheck disable=SC1091
 . "$HOME/export-esp.sh"
 
+# Which firmware to build: FW=battery (default) or FW=combustion.
+FW="${FW:-battery}"
+case "$FW" in
+  battery) FW_ARGS="" ;;
+  combustion) FW_ARGS="--features combustion" ;;
+  *) echo "FW must be battery or combustion (got '$FW')" >&2; exit 1 ;;
+esac
+
+# Don't put one board's firmware on the other. `GET /` names the running
+# variant; images from before there were two don't, and are the battery one.
+RUNNING=$(curl -sS -m 10 "http://$IP/" | awk '/^firmware / {print $2}') \
+  || { echo "can't reach http://$IP/" >&2; exit 1; }
+RUNNING="${RUNNING:-battery}"
+if [[ "$RUNNING" != "$FW" && -z "${FORCE:-}" ]]; then
+  echo "board at $IP runs the '$RUNNING' firmware, not '$FW'." >&2
+  echo "Set FW=$RUNNING, or FORCE=1 to change what this board does." >&2
+  exit 1
+fi
+
 # shellcheck disable=SC2086
-cargo build --release ${CARGO_ARGS:-}
+cargo build --release $FW_ARGS ${CARGO_ARGS:-}
 ELF=target/xtensa-esp32-none-elf/release/batterymon
-IMG=target/ota.bin
+IMG="target/ota-$FW.bin"
 espflash save-image --chip esp32 "$ELF" "$IMG" >/dev/null
 echo "image: $(wc -c < "$IMG") bytes"
 

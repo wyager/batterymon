@@ -11,7 +11,13 @@ POLL="${2:-}"
 mkdir -p captures
 SNAP="captures/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$SNAP"
-for page in "" devices gatt renogy victron; do
+# The board says which firmware it runs (older battery images don't).
+if curl -sS -m 10 "http://$IP/" | grep -q '^firmware combustion'; then
+  PAGES=(devices combustion status.json)
+else
+  PAGES=(devices gatt renogy victron)
+fi
+for page in "" "${PAGES[@]}"; do
   curl -sS -m 10 "http://$IP/$page" > "$SNAP/${page:-summary}.txt" || echo "failed: /$page" >&2
 done
 echo "snapshot: $SNAP"

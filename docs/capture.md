@@ -1,5 +1,9 @@
 # Capture firmware: what it collects and how to get it
 
+This describes the default (battery box) firmware. The Combustion thermometer
+variant shares the endpoints marked below and is described in
+[`combustion.md`](combustion.md).
+
 The board is meant to sit in the box (PoE only, no USB) and collect everything
 needed to work out the Renogy and Victron data. Pull the data and update the
 firmware over Ethernet.
@@ -68,12 +72,13 @@ app is connected, sessions fail with a connect timeout.
 | Path | |
 |---|---|
 | `GET /status.json` | **for polling**: battery + solar readings in SI units, `null` if unknown, `age_s` per device |
-| `GET /` | build id, boot/OTA state, Victron + Renogy summary |
+| `GET /` | build id, `firmware battery`, boot/OTA state, Victron + Renogy summary |
 | `GET /devices` | every advertiser with raw `adv=`/`rsp=` hex |
 | `GET /log?since=N` | event lines `seq t_ms text` with seq > N (128-line ring) |
 | `GET /gatt` | last Renogy GATT dump |
 | `GET /renogy` | decoded battery values + latest raw Modbus reply per block |
 | `GET /victron` | decoded solar charger values |
+| | *(shared with the Combustion variant: `/`, `/status.json`, `/devices`, `/log`, `/ota`, `/reboot`)* |
 | `PUT /ota` | firmware image, `Authorization: Bearer $(cat keys/ota.token)` |
 | `POST /reboot` | same auth |
 

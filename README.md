@@ -40,6 +40,13 @@ $ curl http://<board>/status.json
 See [`docs/capture.md`](docs/capture.md) for the endpoints and capture cycle,
 and [`docs/hardware.md`](docs/hardware.md) for board pinout and gotchas.
 
+### Second firmware: Combustion thermometers
+
+`--features combustion` builds a different firmware for the same board. It
+reads [Combustion Inc.](https://combustion.inc) Predictive Thermometer probes,
+the Giant Grill Gauge and MeatNet nodes from their BLE adverts and serves the
+temperatures at `/status.json`. See [`docs/combustion.md`](docs/combustion.md).
+
 ### Renogy RBT...TM notes
 
 The TM batteries don't use the `ffd0`/`ffd1` service that renogy-bt documents:
@@ -75,6 +82,10 @@ After that the board can stay in the box:
 scripts/collect.sh <ip>   # snapshot all pages + append the event log
 scripts/ota.sh <ip>       # build and upload new firmware
 ```
+
+`FW=combustion` in front of `scripts/flash.sh` or `scripts/ota.sh` selects the
+Combustion firmware. `scripts/test-host.sh` runs the unit tests of the
+decoders that only need `core`.
 
 ### Patched esp-hal
 

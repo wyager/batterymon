@@ -5,7 +5,9 @@
 //! - [`LOG`]: a ring buffer of text events with increasing sequence numbers,
 //!   so a client can poll `/log?since=N` and never miss or repeat a line
 //!   (unless it falls more than [`LOG_LINES`] behind).
-//! - [`RENOGY`] / [`VICTRON`]: latest results for the devices we care about.
+//! - [`RENOGY`] / [`VICTRON`]: latest results for the devices we care about
+//!   (battery firmware).
+//! - [`COMBUSTION`]: latest reading per thermometer (`combustion` firmware).
 
 use core::{
     cell::RefCell,
@@ -19,6 +21,10 @@ use heapless::{String, Vec};
 use trouble_host::prelude::AdStructure;
 
 use crate::{
+    combustion::{
+        self, Advert, CentiCelsius, Gauge, NodeKind, NodeSerial, NormalReading, Probe,
+        ProbeReading, ProbeSource,
+    },
     hex::Hex,
     victron::{self, SolarCharger},
 };
@@ -120,6 +126,8 @@ pub enum Interest {
     Renogy,
     /// Advertises Victron manufacturer data.
     Victron,
+    /// Advertises Combustion Inc. manufacturer data.
+    Combustion,
 }
 
 #[derive(Clone)]
@@ -191,8 +199,11 @@ pub fn manufacturer_data(data: &[u8]) -> Option<(u16, &[u8])> {
 }
 
 fn classify(name: &str, data: &[u8]) -> Interest {
-    if manufacturer_data(data).is_some_and(|(c, _)| c == victron::COMPANY_ID) {
+    let company = manufacturer_data(data).map(|(c, _)| c);
+    if company == Some(victron::COMPANY_ID) {
         Interest::Victron
+    } else if company == Some(combustion::COMPANY_ID) {
+        Interest::Combustion
     } else if name.starts_with("RNG") || name.starts_with("BT-TH") || name.starts_with("RBT") {
         Interest::Renogy
     } else {
@@ -282,10 +293,13 @@ pub fn record_advert(
         }
 
         // Log every device once, and every payload change of interesting ones.
+        // Not Combustion's: every advert differs (a node cycles through its
+        // own and each probe's), and `record_combustion` logs what matters.
+        let log_changes = matches!(dev.interest, Interest::Renogy | Interest::Victron);
         let due = dev
             .last_logged
             .is_none_or(|t| now - t >= CHANGE_LOG_INTERVAL);
-        if first || (changed && dev.interest != Interest::None && due) {
+        if first || (changed && log_changes && due) {
             dev.last_logged = Some(now);
             let ev = if is_scan_rsp { "rsp" } else { "adv" };
             crate::event!(
@@ -398,4 +412,203 @@ impl RenogyState {
             }
         }
     }
+}
+
+// ── Combustion ─────────────────────────────────────────────────────────────
+
+pub const MAX_PROBES: usize = 8;
+pub const MAX_GAUGES: usize = 4;
+pub const MAX_NODES: usize = 8;
+
+/// When and how strongly we last received something.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub at: Instant,
+    pub rssi: i8,
+}
+
+pub struct ProbeEntry {
+    /// The newest advert of any mode, whichever way it reached us (for the
+    /// id, color and battery flag).
+    pub latest: Probe,
+    pub updated: Instant,
+    /// The newest Normal-mode reading. Kept apart from `instant_read`: a
+    /// probe being handled sends both kinds in turn.
+    pub normal: Option<(NormalReading, Instant)>,
+    pub instant_read: Option<(CentiCelsius, Instant)>,
+    /// Last advert from the probe itself.
+    pub direct: Option<Heard>,
+    /// Last copy from a MeatNet node (the RSSI is the node's, not the
+    /// probe's), and the hop count it carried.
+    pub relayed: Option<(Heard, u8)>,
+    pub reports: u32,
+}
+
+pub struct GaugeEntry {
+    pub gauge: Gauge,
+    pub heard: Heard,
+    pub reports: u32,
+}
+
+/// A node that only announces itself (Booster, Display, Engine).
+pub struct NodeEntry {
+    pub kind: NodeKind,
+    pub serial: NodeSerial,
+    pub heard: Heard,
+    pub reports: u32,
+}
+
+pub struct CombustionState {
+    pub probes: Vec<ProbeEntry, MAX_PROBES>,
+    pub gauges: Vec<GaugeEntry, MAX_GAUGES>,
+    pub nodes: Vec<NodeEntry, MAX_NODES>,
+    pub decode_errors: u32,
+    pub last_error: Option<combustion::DecodeError>,
+}
+
+pub static COMBUSTION: Shared<CombustionState> = Mutex::new(RefCell::new(CombustionState {
+    probes: Vec::new(),
+    gauges: Vec::new(),
+    nodes: Vec::new(),
+    decode_errors: 0,
+    last_error: None,
+}));
+
+/// Returns the entry `matches` picks, or a new one built by `new`. A full
+/// table gives up its stalest entry (`heard_at`). The bool is true for a
+/// new entry.
+fn entry_for<T, const N: usize>(
+    list: &mut Vec<T, N>,
+    matches: impl Fn(&T) -> bool,
+    heard_at: impl Fn(&T) -> Instant,
+    new: impl FnOnce() -> T,
+) -> (&mut T, bool) {
+    if let Some(i) = list.iter().position(&matches) {
+        return (&mut list[i], false);
+    }
+    let i = match list.push(new()) {
+        Ok(()) => list.len() - 1,
+        Err(fresh) => {
+            let stalest = list
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| heard_at(e))
+                .map_or(0, |(i, _)| i);
+            list[stalest] = fresh;
+            stalest
+        }
+    };
+    (&mut list[i], true)
+}
+
+/// Decodes one Combustion manufacturer-data payload (without the company
+/// id) and stores it in [`COMBUSTION`]. Logs each device once, and probe
+/// low-battery changes.
+pub fn record_combustion(rssi: i8, payload: &[u8]) {
+    let heard = Heard {
+        at: Instant::now(),
+        rssi,
+    };
+    let advert = combustion::decode(payload);
+    COMBUSTION.lock(|c| {
+        let mut c = c.borrow_mut();
+        match advert {
+            Err(e) => {
+                c.decode_errors = c.decode_errors.wrapping_add(1);
+                if c.last_error != Some(e) {
+                    crate::event!("combustion decode error {:?} data={}", e, Hex(payload));
+                }
+                c.last_error = Some(e);
+            }
+            // Nothing to record: the node has no probe to repeat.
+            Ok(Advert::NoProbeToRelay) => {}
+            Ok(Advert::Probe { source, probe }) => {
+                let (e, new) = entry_for(
+                    &mut c.probes,
+                    |e| e.latest.serial == probe.serial,
+                    |e| e.updated,
+                    || ProbeEntry {
+                        latest: probe,
+                        updated: heard.at,
+                        normal: None,
+                        instant_read: None,
+                        direct: None,
+                        relayed: None,
+                        reports: 0,
+                    },
+                );
+                if new {
+                    crate::event!(
+                        "combustion probe {} id={} {:?} rssi={} {:?}",
+                        probe.serial,
+                        probe.id,
+                        source,
+                        rssi,
+                        probe.reading
+                    );
+                } else if e.latest.battery_low != probe.battery_low {
+                    crate::event!(
+                        "combustion probe {} battery_low={}",
+                        probe.serial,
+                        probe.battery_low
+                    );
+                }
+                e.latest = probe;
+                e.updated = heard.at;
+                e.reports = e.reports.wrapping_add(1);
+                match probe.reading {
+                    ProbeReading::Normal(n) => e.normal = Some((n, heard.at)),
+                    ProbeReading::InstantRead(t) => e.instant_read = Some((t, heard.at)),
+                    ProbeReading::Unavailable => {}
+                }
+                match source {
+                    ProbeSource::Direct => e.direct = Some(heard),
+                    ProbeSource::Relayed { hops } => e.relayed = Some((heard, hops)),
+                }
+            }
+            Ok(Advert::Gauge(gauge)) => {
+                let (e, new) = entry_for(
+                    &mut c.gauges,
+                    |e| e.gauge.serial == gauge.serial,
+                    |e| e.heard.at,
+                    || GaugeEntry {
+                        gauge,
+                        heard,
+                        reports: 0,
+                    },
+                );
+                if new {
+                    crate::event!(
+                        "combustion gauge {} id={} rssi={} temp={:?}",
+                        gauge.serial,
+                        gauge.id,
+                        rssi,
+                        gauge.temperature
+                    );
+                }
+                e.gauge = gauge;
+                e.heard = heard;
+                e.reports = e.reports.wrapping_add(1);
+            }
+            Ok(Advert::Node { kind, serial }) => {
+                let (e, new) = entry_for(
+                    &mut c.nodes,
+                    |e| e.serial == serial,
+                    |e| e.heard.at,
+                    || NodeEntry {
+                        kind,
+                        serial,
+                        heard,
+                        reports: 0,
+                    },
+                );
+                if new {
+                    crate::event!("combustion {} {} rssi={}", kind.name(), serial, rssi);
+                }
+                e.kind = kind;
+                e.heard = heard;
+                e.reports = e.reports.wrapping_add(1);
+            }
+        }
+    });
 }

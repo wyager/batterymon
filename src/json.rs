@@ -154,6 +154,26 @@ impl<'w, W: Write> Object<'w, W> {
         self.out.write_char(']')
     }
 
+    /// An array of objects, one per item, each filled in by `f`.
+    pub fn objects<T>(
+        &mut self,
+        key: &str,
+        items: impl IntoIterator<Item = T>,
+        mut f: impl FnMut(&mut Object<'_, W>, T) -> fmt::Result,
+    ) -> fmt::Result {
+        self.key(key)?;
+        self.out.write_char('[')?;
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                self.out.write_char(',')?;
+            }
+            let mut inner = Object::new(self.out)?;
+            f(&mut inner, item)?;
+            inner.end()?;
+        }
+        self.out.write_char(']')
+    }
+
     pub fn end(self) -> fmt::Result {
         self.out.write_char('}')
     }
@@ -171,5 +191,26 @@ mod tests {
         assert_eq!(Fixed::new(-5, 2).to_string(), "-0.05");
         assert_eq!(Fixed::new(1326, 2).to_string(), "13.26");
         assert_eq!(Fixed::new(7, 0).to_string(), "7");
+    }
+
+    #[test]
+    fn nested_objects_and_arrays() {
+        extern crate std;
+        let mut out = std::string::String::new();
+        let mut o = Object::new(&mut out).unwrap();
+        o.field("a", 1u8).unwrap();
+        o.objects("list", [3u8, 4], |j, n| {
+            j.field("n", n)?;
+            j.array("half", [Fixed::new(i64::from(n) * 5, 1)])
+        })
+        .unwrap();
+        o.objects("none", core::iter::empty::<u8>(), |_, _| Ok(()))
+            .unwrap();
+        o.object("inner", |j| j.field("s", Some("x\"y"))).unwrap();
+        o.end().unwrap();
+        assert_eq!(
+            out,
+            r#"{"a":1,"list":[{"n":3,"half":[1.5]},{"n":4,"half":[2.0]}],"none":[],"inner":{"s":"x\"y"}}"#
+        );
     }
 }
